@@ -136,10 +136,13 @@ class MediaResult:
     album: list[AlbumItem] | None = None
     uploader: str | None = None
     telegram_url_fallback: Callable[[ProgressCallback | None, CancelCheck | None], MediaResult] | None = None
+    performer: str | None = None
+    duration: int | None = None
+    thumbnail_path: Path | None = None
 
     @property
     def needs_cleanup(self) -> bool:
-        if self.file_path is not None:
+        if self.file_path is not None or self.thumbnail_path is not None:
             return True
         if self.album:
             return any(item.path is not None for item in self.album)
@@ -261,6 +264,7 @@ def resolve_media(
     if (
         not instagram_url
         and not _is_youtube_url(url)
+        and not _is_audio_url(url)
         and not force_audio
         and not quality_download
         and not url.startswith(("ytsearch", "scsearch"))
@@ -406,6 +410,17 @@ def resolve_media(
         if file_size > get_max_file_size():
             raise FileTooLargeError(file_size, tried_lower_quality=True)
 
+        performer, duration, thumbnail_path = (
+            _finalize_audio_metadata(
+                downloaded,
+                info,
+                output_dir,
+                title=title,
+                display_title=display_title,
+            )
+            if is_audio
+            else (None, None, None)
+        )
         return MediaResult(
             title=title,
             is_audio=is_audio,
@@ -413,6 +428,9 @@ def resolve_media(
             file_path=downloaded,
             used_direct=False,
             uploader=_uploader_from_info(info),
+            performer=performer,
+            duration=duration,
+            thumbnail_path=thumbnail_path,
         )
     except DownloadCancelledError:
         _cleanup_job_dir(output_dir)
@@ -645,6 +663,16 @@ def download_from_info(
         cleanup_file(downloaded)
         raise FileTooLargeError(file_size, tried_lower_quality=True)
 
+    performer, duration, thumbnail_path = (
+        _finalize_audio_metadata(
+            downloaded,
+            cached_info,
+            output_dir,
+            title=title,
+        )
+        if is_audio
+        else (None, None, None)
+    )
     return MediaResult(
         title=title,
         is_audio=is_audio,
@@ -652,6 +680,9 @@ def download_from_info(
         file_path=downloaded,
         used_direct=False,
         uploader=_uploader_from_info(cached_info),
+        performer=performer,
+        duration=duration,
+        thumbnail_path=thumbnail_path,
     )
 
 
@@ -1064,6 +1095,132 @@ def available_video_heights(info: dict) -> list[int]:
     return sorted(found)
 
 
+def _performer_from_info(info: dict, *, display_title: str | None = None) -> str | None:
+    artist = info.get("artist")
+    if isinstance(artist, str) and artist.strip():
+        return artist.strip()
+    artists = info.get("artists")
+    if isinstance(artists, (list, tuple)):
+        joined = ", ".join(str(a).strip() for a in artists if str(a).strip())
+        if joined:
+            return joined
+    for key in ("creator", "uploader", "channel"):
+        val = info.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if display_title and " - " in display_title:
+        left = display_title.split(" - ", 1)[0].strip()
+        if left:
+            return left
+    return None
+
+
+def _duration_from_info(info: dict) -> int | None:
+    raw = info.get("duration")
+    if raw is None:
+        return None
+    try:
+        sec = int(round(float(raw)))
+        return sec if sec > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _prepare_audio_thumbnail(thumb_url: str, output_dir: Path) -> Path | None:
+    try:
+        from PIL import Image
+        import io
+
+        with make_client() as client:
+            resp = client.get(thumb_url, timeout=10.0)
+            resp.raise_for_status()
+            if len(resp.content) > 10 * 1024 * 1024:
+                return None
+            img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+            img.thumbnail((320, 320))
+            dest = output_dir / "thumb.jpg"
+            img.save(dest, format="JPEG", quality=88, optimize=True)
+            return dest
+    except Exception as exc:
+        logger.debug("Audio thumbnail fetch failed (%s): %s", thumb_url[:80], exc)
+        return None
+
+
+def _embed_mp3_tags(
+    mp3_path: Path,
+    *,
+    title: str,
+    performer: str | None,
+    info: dict,
+    thumb_path: Path | None,
+) -> None:
+    if mp3_path.suffix.lower() != ".mp3":
+        return
+    try:
+        from mutagen.id3 import ID3, APIC, TALB, TCON, TDRC, TIT2, TPE1, error as ID3Error
+    except ImportError:
+        return
+    try:
+        try:
+            tags = ID3(str(mp3_path))
+        except ID3Error:
+            tags = ID3()
+        if title:
+            tags.delall("TIT2")
+            tags.add(TIT2(encoding=3, text=title))
+        if performer:
+            tags.delall("TPE1")
+            tags.add(TPE1(encoding=3, text=performer))
+        album = info.get("album")
+        if isinstance(album, str) and album.strip():
+            tags.delall("TALB")
+            tags.add(TALB(encoding=3, text=album.strip()))
+        genre = info.get("genre")
+        if isinstance(genre, str) and genre.strip():
+            tags.delall("TCON")
+            tags.add(TCON(encoding=3, text=genre.strip()))
+        year = info.get("release_year") or (str(info.get("upload_date") or "")[:4] or None)
+        if year and str(year).isdigit():
+            tags.delall("TDRC")
+            tags.add(TDRC(encoding=3, text=str(year)))
+        if thumb_path and thumb_path.is_file():
+            tags.delall("APIC")
+            tags.add(
+                APIC(
+                    encoding=3,
+                    mime="image/jpeg",
+                    type=3,
+                    desc="Cover",
+                    data=thumb_path.read_bytes(),
+                )
+            )
+        tags.save(str(mp3_path), v2_version=3)
+    except Exception as exc:
+        logger.debug("Could not embed MP3 tags on %s: %s", mp3_path.name, exc)
+
+
+def _finalize_audio_metadata(
+    downloaded: Path,
+    info: dict,
+    output_dir: Path,
+    *,
+    title: str,
+    display_title: str | None = None,
+) -> tuple[str | None, int | None, Path | None]:
+    performer = _performer_from_info(info, display_title=display_title)
+    duration = _duration_from_info(info)
+    thumb_url = thumbnail_url_from_info(info)
+    thumb_path = _prepare_audio_thumbnail(thumb_url, output_dir) if thumb_url else None
+    _embed_mp3_tags(
+        downloaded,
+        title=title,
+        performer=performer,
+        info=info,
+        thumb_path=thumb_path,
+    )
+    return performer, duration, thumb_path
+
+
 def thumbnail_url_from_info(info: dict) -> str | None:
     thumb = info.get("thumbnail")
     if isinstance(thumb, str) and thumb.startswith("http"):
@@ -1403,6 +1560,8 @@ def _apply_network_opts(opts: dict) -> None:
 
 def is_youtube_bot_check(exc: BaseException | str) -> bool:
     text = str(exc).lower()
+    if "confirm your age" in text:
+        return False
     return (
         "sign in to confirm" in text
         or "confirm you're not a bot" in text
@@ -1499,14 +1658,11 @@ def _build_ydl_opts(
             # exact same video. Kept as an absolute last resort only, not
             # preferred, in case every other client ever fails to extract at
             # all (not just fetch) for some future video.
+            # Use yt-dlp's curated default clients (e.g. visionos/web) first;
+            # forcing tv/mweb/android without PO tokens triggers bot-checks and 403s.
             "youtube": {
                 "player_client": [
-                    "tv",
-                    "web_embedded",
-                    "mweb",
-                    "android",
-                    "web",
-                    "android_vr",
+                    "default",
                 ],
             },
         },
@@ -1518,6 +1674,9 @@ def _build_ydl_opts(
     _maybe_impersonate(opts, url)
 
     # Keep Instagram polite but don't add a full second between every request
+    if url and url.startswith(("ytsearch", "scsearch", "gdsearch", "yscsearch")):
+        opts["ignoreerrors"] = True
+
     if url and _is_instagram_url(url):
         opts["sleep_interval_requests"] = 0
         opts["socket_timeout"] = 12

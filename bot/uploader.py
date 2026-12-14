@@ -172,24 +172,33 @@ async def materialize_file_id(
             raise RuntimeError("No image data to upload.")
     elif result.is_audio:
         kind = "audio"
+        audio_kw = _audio_meta_kwargs(result)
         if result.direct_url:
-            sent = await bot.send_audio(
-                chat_id=owner_chat_id,
-                audio=result.direct_url,
-                caption=caption or None,
-                parse_mode=parse,
-                title=(result.title or "audio")[:64],
-                disable_notification=True,
+            sent = await _send_audio_with_thumb(
+                lambda extra: bot.send_audio(
+                    chat_id=owner_chat_id,
+                    audio=result.direct_url,
+                    caption=caption or None,
+                    parse_mode=parse,
+                    disable_notification=True,
+                    **audio_kw,
+                    **extra,
+                ),
+                result.thumbnail_path,
             )
         elif result.file_path:
             with result.file_path.open("rb") as fh:
-                sent = await bot.send_audio(
-                    chat_id=owner_chat_id,
-                    audio=InputFile(fh, filename=result.file_path.name),
-                    caption=caption or None,
-                    parse_mode=parse,
-                    title=(result.title or "audio")[:64],
-                    disable_notification=True,
+                sent = await _send_audio_with_thumb(
+                    lambda extra: bot.send_audio(
+                        chat_id=owner_chat_id,
+                        audio=InputFile(fh, filename=result.file_path.name),
+                        caption=caption or None,
+                        parse_mode=parse,
+                        disable_notification=True,
+                        **audio_kw,
+                        **extra,
+                    ),
+                    result.thumbnail_path,
                 )
         else:
             raise RuntimeError("No audio data to upload.")
@@ -669,6 +678,24 @@ _VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"}
 _AUDIO_SUFFIXES = {".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".aac"}
 
 
+def _audio_meta_kwargs(result: MediaResult) -> dict:
+    kw: dict = {"title": (result.title or "audio")[:64]}
+    performer = getattr(result, "performer", None) or getattr(result, "uploader", None)
+    if performer:
+        kw["performer"] = performer[:64]
+    duration = getattr(result, "duration", None)
+    if duration:
+        kw["duration"] = int(duration)
+    return kw
+
+
+async def _send_audio_with_thumb(sender, thumbnail_path: Path | None):
+    if thumbnail_path and thumbnail_path.is_file():
+        with thumbnail_path.open("rb") as tfh:
+            return await sender({"thumbnail": InputFile(tfh, filename=thumbnail_path.name)})
+    return await sender({})
+
+
 def _send_as_audio(result: MediaResult) -> bool:
     """Hard guard: mp4/webm/etc. must never use reply_audio (Telegram audio UI)."""
     if result.file_path:
@@ -719,7 +746,7 @@ async def _send_via_file_id(message: Message, result: MediaResult, caption: str,
     if result.is_audio:
         sent = await message.reply_audio(
             audio=result.telegram_file_id,
-            title=result.title[:64],
+            **_audio_meta_kwargs(result),
             **kwargs,
         )
     else:
@@ -738,10 +765,14 @@ async def _send_via_bot_api_url(message: Message, result: MediaResult, caption: 
         if parse:
             kwargs["parse_mode"] = parse
     if result.is_audio:
-        return await message.reply_audio(
-            audio=result.direct_url,
-            title=result.title[:64],
-            **kwargs,
+        return await _send_audio_with_thumb(
+            lambda extra: message.reply_audio(
+                audio=result.direct_url,
+                **_audio_meta_kwargs(result),
+                **kwargs,
+                **extra,
+            ),
+            result.thumbnail_path,
         )
     return await message.reply_video(
         video=result.direct_url,
@@ -772,10 +803,14 @@ async def _send_via_bot_api_file(
                 read_file_handle=False,
             )
             if result.is_audio:
-                return await message.reply_audio(
-                    audio=upload,
-                    title=result.title[:64],
-                    **kwargs,
+                return await _send_audio_with_thumb(
+                    lambda extra: message.reply_audio(
+                        audio=upload,
+                        **_audio_meta_kwargs(result),
+                        **kwargs,
+                        **extra,
+                    ),
+                    result.thumbnail_path,
                 )
             return await message.reply_video(
                 video=upload,

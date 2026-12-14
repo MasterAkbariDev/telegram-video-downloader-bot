@@ -59,6 +59,7 @@ _SKIP_IMAGE_HINTS = (
 class IgSlide:
     kind: str  # "image" | "video"
     url: str
+    fallback_urls: tuple[str, ...] = ()
 
 
 _POST_PATH = re.compile(
@@ -189,6 +190,9 @@ def _capture_media(ydl, url: str) -> dict:
                                    product.get("edge_sidecar_to_children") or
                                    product.get("media_type") == 8 or len(products) > 1),
             }
+        for item in items:
+            if item.fallback_urls:
+                item.fallback_urls = tuple(u for u in item.fallback_urls if _is_media_cdn(u))
         slides.extend(items)
     username = (products[0].get("user") or {}).get("username")
     return {"slides": slides, "uploader": username, "anonymous": not ydl.params.get("cookiefile")}
@@ -514,43 +518,31 @@ def _slides_from_carousel_media(arr: list) -> list[IgSlide]:
             or item.get("video_url")
         )
         if is_video:
-            url = None
-            video_versions = item.get("video_versions") or []
-            if isinstance(video_versions, list) and video_versions:
-                url = (video_versions[0] or {}).get("url")
-            if not url:
-                url = item.get("video_url")
-            if url:
-                slides.append(IgSlide(kind="video", url=_clean_url(str(url))))
+            vurls = _ranked_video_urls(item)
+            if vurls:
+                slides.append(IgSlide(kind="video", url=vurls[0], fallback_urls=tuple(vurls[1:])))
             # Never fall back to poster image for video slides
             continue
 
-        candidates = (
-            ((item.get("image_versions2") or {}).get("candidates"))
-            if isinstance(item.get("image_versions2"), dict)
-            else None
-        )
-        if isinstance(candidates, list) and candidates:
-            url = _best_image_candidate_url(candidates)
-            if url and not _skip_image(url):
-                slides.append(IgSlide(kind="image", url=url))
-                continue
-        # display_resources: [{src, config_width, config_height}, ...]
-        resources = item.get("display_resources")
-        if isinstance(resources, list) and resources:
-            url = _best_display_resource_url(resources)
-            if url:
-                slides.append(IgSlide(kind="image", url=url))
-                continue
-        display = item.get("display_url") or item.get("display_src")
-        if display and not _skip_image(str(display)):
-            slides.append(IgSlide(kind="image", url=_clean_url(str(display))))
+        iurls = _ranked_item_image_urls(item)
+        if iurls:
+            slides.append(IgSlide(kind="image", url=iurls[0], fallback_urls=tuple(iurls[1:])))
     return slides if len(slides) == len(arr) else []
 
 
-def _best_display_resource_url(resources: list) -> str | None:
-    scored: list[tuple[int, str]] = []
-    for r in resources:
+def _dedupe_urls(urls: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in urls:
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def _ranked_display_resource_urls(resources: list) -> list[str]:
+    scored: list[tuple[int, int, str]] = []
+    for idx, r in enumerate(resources):
         if not isinstance(r, dict):
             continue
         url = r.get("src") or r.get("url")
@@ -561,17 +553,20 @@ def _best_display_resource_url(resources: list) -> str | None:
             h = int(r.get("config_height") or r.get("height") or 0)
         except (TypeError, ValueError):
             w = h = 0
-        scored.append((w * h, _clean_url(str(url))))
-    if not scored:
-        return None
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return scored[0][1]
+        scored.append((w * h, -idx, _clean_url(str(url))))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return _dedupe_urls([item[2] for item in scored])
 
 
-def _best_image_candidate_url(candidates: list) -> str | None:
-    """Pick the highest-resolution image URL (avoid cropped / tiny thumbs)."""
-    scored: list[tuple[int, str]] = []
-    for c in candidates:
+def _best_display_resource_url(resources: list) -> str | None:
+    urls = _ranked_display_resource_urls(resources)
+    return urls[0] if urls else None
+
+
+def _ranked_image_candidate_urls(candidates: list) -> list[str]:
+    """Rank image candidate URLs by resolution (preserving order on ties)."""
+    scored: list[tuple[int, int, str]] = []
+    for idx, c in enumerate(candidates):
         if not isinstance(c, dict):
             continue
         url = c.get("url")
@@ -582,11 +577,42 @@ def _best_image_candidate_url(candidates: list) -> str | None:
             h = int(c.get("height") or 0)
         except (TypeError, ValueError):
             w = h = 0
-        scored.append((w * h, _clean_url(str(url))))
-    if not scored:
-        return None
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return scored[0][1]
+        scored.append((w * h, -idx, _clean_url(str(url))))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return _dedupe_urls([item[2] for item in scored])
+
+
+def _best_image_candidate_url(candidates: list) -> str | None:
+    """Pick the highest-resolution image URL (avoid cropped / tiny thumbs)."""
+    urls = _ranked_image_candidate_urls(candidates)
+    return urls[0] if urls else None
+
+
+def _ranked_video_urls(item: dict) -> list[str]:
+    urls: list[str] = []
+    vurl = item.get("video_url")
+    if vurl:
+        urls.append(_clean_url(str(vurl)))
+    versions = item.get("video_versions")
+    if isinstance(versions, list):
+        for v in versions:
+            if isinstance(v, dict) and v.get("url"):
+                urls.append(_clean_url(str(v["url"])))
+    return _dedupe_urls(urls)
+
+
+def _ranked_item_image_urls(item: dict) -> list[str]:
+    urls: list[str] = []
+    versions = item.get("image_versions2")
+    if isinstance(versions, dict):
+        urls.extend(_ranked_image_candidate_urls(versions.get("candidates") or []))
+    resources = item.get("display_resources")
+    if isinstance(resources, list) and resources:
+        urls.extend(_ranked_display_resource_urls(resources))
+    display = item.get("display_url") or item.get("display_src")
+    if display and not _skip_image(str(display)):
+        urls.append(_clean_url(str(display)))
+    return _dedupe_urls(urls)
 
 
 def _slides_from_display_video_pairs(text: str) -> list[IgSlide]:
@@ -670,30 +696,14 @@ def _slide_from_node(node: dict) -> IgSlide | None:
         node.get("__typename") == "GraphVideo" or node.get("video_versions") or node.get("video_url")
     )
     if is_video:
-        vurl = node.get("video_url")
-        if vurl:
-            return IgSlide(kind="video", url=_clean_url(str(vurl)))
-        versions = node.get("video_versions")
-        if isinstance(versions, list) and versions:
-            vurl = (versions[0] or {}).get("url")
-            if vurl:
-                return IgSlide(kind="video", url=_clean_url(str(vurl)))
+        vurls = _ranked_video_urls(node)
+        if vurls:
+            return IgSlide(kind="video", url=vurls[0], fallback_urls=tuple(vurls[1:]))
         # Video without a playable URL — skip poster (yt-dlp / other parsers)
         return None
-    # Prefer full-res candidates over display_url (often cropped for feed)
-    versions = node.get("image_versions2")
-    if isinstance(versions, dict):
-        url = _best_image_candidate_url(versions.get("candidates") or [])
-        if url:
-            return IgSlide(kind="image", url=url)
-    resources = node.get("display_resources")
-    if isinstance(resources, list) and resources:
-        url = _best_display_resource_url(resources)
-        if url:
-            return IgSlide(kind="image", url=url)
-    display = node.get("display_url") or node.get("display_src")
-    if display and not _skip_image(str(display)):
-        return IgSlide(kind="image", url=_clean_url(str(display)))
+    iurls = _ranked_item_image_urls(node)
+    if iurls:
+        return IgSlide(kind="image", url=iurls[0], fallback_urls=tuple(iurls[1:]))
     return None
 
 

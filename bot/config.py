@@ -248,9 +248,10 @@ def get_cookies_file() -> str | None:
     if default.is_file():
         if _cookies_file_looks_valid(default):
             return str(default)
-        logger.warning(
-            "%s does not look like a Netscape cookies file — ignoring it", default
-        )
+        if default.stat().st_size > 0:
+            logger.warning(
+                "%s does not look like a Netscape cookies file — ignoring it", default
+            )
     return None
 
 

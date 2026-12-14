@@ -83,7 +83,7 @@ def _build_application() -> Application:
 
     if TELEGRAM_PROXY:
         logger.info("Using proxy: %s", TELEGRAM_PROXY.split("@")[-1])
-        builder = builder.proxy_url(TELEGRAM_PROXY)
+        builder = builder.proxy(TELEGRAM_PROXY).get_updates_proxy(TELEGRAM_PROXY)
 
     builder = builder.post_init(_post_init).post_stop(_post_stop).post_shutdown(_post_stop)
     return builder.build()

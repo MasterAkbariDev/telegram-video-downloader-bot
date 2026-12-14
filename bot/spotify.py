@@ -434,30 +434,80 @@ def _resolve_music_by_query(
             )
 
     if allow_yt_search:
-        for attempt in (1, 2):
+        flat_urls = _flat_ytsearch_urls(query)
+        for yt_url in flat_urls[:3]:
             if cancel_check:
                 cancel_check()
             try:
-                logger.info("Music search fallback ytsearch %r", query)
+                logger.info("Music search fallback youtube hit %s for %r", yt_url, query)
                 return resolve_media(
-                    f"ytsearch5:{query}",
+                    yt_url,
                     progress_callback=progress_callback,
                     cancel_check=cancel_check,
                     force_audio=force_audio,
                     display_title=display_title,
                 )
             except Exception as exc:
-                if attempt == 1 and _looks_transient(exc):
-                    import time
-
-                    logger.info("ytsearch fallback looked transiently blocked, retrying once: %s", exc)
-                    time.sleep(1.5)
-                    continue
                 errors.append(f"youtube: {exc}")
-                logger.warning("Music ytsearch fallback failed: %s", exc)
+                logger.warning("Music youtube hit %s failed: %s", yt_url, exc)
+                if not _looks_transient(exc) and "confirm your age" not in str(exc).lower():
+                    continue
+        if not flat_urls:
+            for attempt in (1, 2):
+                if cancel_check:
+                    cancel_check()
+                try:
+                    logger.info("Music search fallback ytsearch %r", query)
+                    return resolve_media(
+                        f"ytsearch5:{query}",
+                        progress_callback=progress_callback,
+                        cancel_check=cancel_check,
+                        force_audio=force_audio,
+                        display_title=display_title,
+                    )
+                except Exception as exc:
+                    if attempt == 1 and _looks_transient(exc):
+                        import time
+
+                        logger.info("ytsearch fallback looked transiently blocked, retrying once: %s", exc)
+                        time.sleep(1.5)
+                        continue
+                    errors.append(f"youtube: {exc}")
+                    logger.warning("Music ytsearch fallback failed: %s", exc)
 
     detail = "; ".join(errors)[:400] if errors else "no candidates"
     raise RuntimeError(f"{not_found_message} (details: {detail})")
+
+
+def _flat_ytsearch_urls(query: str) -> list[str]:
+    """Quickly list top YouTube search URLs without failing on one age-gated hit."""
+    try:
+        import yt_dlp
+        from bot.config import YTDLP_PROXY
+
+        opts: dict = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": "in_playlist",
+            "ignoreerrors": True,
+        }
+        if YTDLP_PROXY:
+            opts["proxy"] = YTDLP_PROXY
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch5:{query}", download=False) or {}
+        urls: list[str] = []
+        for entry in info.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            vid = entry.get("id")
+            url = entry.get("url")
+            if url and str(url).startswith("http"):
+                urls.append(str(url))
+            elif vid:
+                urls.append(f"https://www.youtube.com/watch?v={vid}")
+        return urls
+    except Exception:
+        return []
 
 
 def _parallel_music_search(
