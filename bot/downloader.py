@@ -1687,7 +1687,7 @@ def _build_ydl_opts(
             {
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
-                "preferredquality": "128",
+                "preferredquality": "320",
             }
         ]
         opts["postprocessor_args"] = {"ffmpeg": ["-threads", str(FFMPEG_THREADS)]}

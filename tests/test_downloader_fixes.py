@@ -180,6 +180,7 @@ class DownloaderYoutubeOptsTest(unittest.TestCase):
             )
         self.assertEqual(opts["extractor_args"]["youtube"]["player_client"], ["default"])
         self.assertEqual(opts["js_runtimes"], {"node": {}})
+        self.assertEqual(opts["postprocessors"][0]["preferredquality"], "320")
 
 
 class SpotifyAndConfigFixesTest(unittest.TestCase):
