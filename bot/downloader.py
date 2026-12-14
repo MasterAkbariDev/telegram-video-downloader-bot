@@ -410,6 +410,8 @@ def resolve_media(
         if file_size > get_max_file_size():
             raise FileTooLargeError(file_size, tried_lower_quality=True)
 
+        if is_audio:
+            downloaded = _ensure_telegram_audio(downloaded, output_dir)
         performer, duration, thumbnail_path = (
             _finalize_audio_metadata(
                 downloaded,
@@ -663,6 +665,8 @@ def download_from_info(
         cleanup_file(downloaded)
         raise FileTooLargeError(file_size, tried_lower_quality=True)
 
+    if is_audio:
+        downloaded = _ensure_telegram_audio(downloaded, output_dir)
     performer, duration, thumbnail_path = (
         _finalize_audio_metadata(
             downloaded,
@@ -1146,15 +1150,88 @@ def _prepare_audio_thumbnail(thumb_url: str, output_dir: Path) -> Path | None:
         return None
 
 
+_NATIVE_TELEGRAM_AUDIO_EXTS = {".mp3", ".m4a"}
+
+
+def _ensure_telegram_audio(downloaded: Path, output_dir: Path) -> Path:
+    """Keep native .mp3/.m4a untouched; convert .webm/.opus/etc. to 320k .mp3."""
+    if downloaded.suffix.lower() in _NATIVE_TELEGRAM_AUDIO_EXTS:
+        return downloaded
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return downloaded
+    dest = output_dir / f"{downloaded.stem}.mp3"
+    if dest == downloaded:
+        return downloaded
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(downloaded),
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "320k",
+            "-threads",
+            str(FFMPEG_THREADS),
+            str(dest),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+        downloaded.unlink(missing_ok=True)
+        return dest
+    dest.unlink(missing_ok=True)
+    return downloaded
+
+
 def _embed_mp3_tags(
-    mp3_path: Path,
+    audio_path: Path,
     *,
     title: str,
     performer: str | None,
     info: dict,
     thumb_path: Path | None,
 ) -> None:
-    if mp3_path.suffix.lower() != ".mp3":
+    suffix = audio_path.suffix.lower()
+    album = info.get("album")
+    album_str = album.strip() if isinstance(album, str) and album.strip() else None
+    genre = info.get("genre")
+    genre_str = genre.strip() if isinstance(genre, str) and genre.strip() else None
+    year_raw = info.get("release_year") or (str(info.get("upload_date") or "")[:4] or None)
+    year_str = str(year_raw) if year_raw and str(year_raw).isdigit() else None
+
+    if suffix == ".m4a":
+        try:
+            from mutagen.mp4 import MP4, MP4Cover
+        except ImportError:
+            return
+        try:
+            mp4 = MP4(str(audio_path))
+            if mp4.tags is None:
+                mp4.add_tags()
+            if title:
+                mp4.tags["\xa9nam"] = [title]
+            if performer:
+                mp4.tags["\xa9ART"] = [performer]
+            if album_str:
+                mp4.tags["\xa9alb"] = [album_str]
+            if genre_str:
+                mp4.tags["\xa9gen"] = [genre_str]
+            if year_str:
+                mp4.tags["\xa9day"] = [year_str]
+            if thumb_path and thumb_path.is_file():
+                mp4.tags["covr"] = [MP4Cover(thumb_path.read_bytes(), imageformat=MP4Cover.FORMAT_JPEG)]
+            mp4.save()
+        except Exception as exc:
+            logger.debug("Could not embed M4A tags on %s: %s", audio_path.name, exc)
+        return
+
+    if suffix != ".mp3":
         return
     try:
         from mutagen.id3 import ID3, APIC, TALB, TCON, TDRC, TIT2, TPE1, error as ID3Error
@@ -1162,7 +1239,7 @@ def _embed_mp3_tags(
         return
     try:
         try:
-            tags = ID3(str(mp3_path))
+            tags = ID3(str(audio_path))
         except ID3Error:
             tags = ID3()
         if title:
@@ -1171,18 +1248,15 @@ def _embed_mp3_tags(
         if performer:
             tags.delall("TPE1")
             tags.add(TPE1(encoding=3, text=performer))
-        album = info.get("album")
-        if isinstance(album, str) and album.strip():
+        if album_str:
             tags.delall("TALB")
-            tags.add(TALB(encoding=3, text=album.strip()))
-        genre = info.get("genre")
-        if isinstance(genre, str) and genre.strip():
+            tags.add(TALB(encoding=3, text=album_str))
+        if genre_str:
             tags.delall("TCON")
-            tags.add(TCON(encoding=3, text=genre.strip()))
-        year = info.get("release_year") or (str(info.get("upload_date") or "")[:4] or None)
-        if year and str(year).isdigit():
+            tags.add(TCON(encoding=3, text=genre_str))
+        if year_str:
             tags.delall("TDRC")
-            tags.add(TDRC(encoding=3, text=str(year)))
+            tags.add(TDRC(encoding=3, text=year_str))
         if thumb_path and thumb_path.is_file():
             tags.delall("APIC")
             tags.add(
@@ -1194,9 +1268,9 @@ def _embed_mp3_tags(
                     data=thumb_path.read_bytes(),
                 )
             )
-        tags.save(str(mp3_path), v2_version=3)
+        tags.save(str(audio_path), v2_version=3)
     except Exception as exc:
-        logger.debug("Could not embed MP3 tags on %s: %s", mp3_path.name, exc)
+        logger.debug("Could not embed MP3 tags on %s: %s", audio_path.name, exc)
 
 
 def _finalize_audio_metadata(
@@ -1682,15 +1756,8 @@ def _build_ydl_opts(
         opts["socket_timeout"] = 12
         opts["extractor_retries"] = 0
 
-    if audio_preferred:
-        opts["postprocessors"] = [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "320",
-            }
-        ]
-        opts["postprocessor_args"] = {"ffmpeg": ["-threads", str(FFMPEG_THREADS)]}
+    # Audio container conversion (.webm/.opus -> 320k .mp3) happens after download
+    # in _ensure_telegram_audio() so native .mp3 and .m4a streams avoid re-encoding.
 
     return opts
 
@@ -1832,8 +1899,9 @@ def _is_format_unavailable(exc: DownloadError) -> bool:
 
 
 def _audio_format() -> str:
-    # Avoid filesize filters — unknown size makes every format "unavailable"
-    return "bestaudio/best/bestaudio[ext=m4a]/bestaudio[ext=mp3]"
+    # Prefer native .mp3 or .m4a (AAC) to avoid lossy re-encoding while staying
+    # compatible with Telegram's audio player and embedded cover art/tags.
+    return "bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio/best"
 
 
 def _is_audio_url(url: str) -> bool:

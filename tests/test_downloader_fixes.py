@@ -180,7 +180,6 @@ class DownloaderYoutubeOptsTest(unittest.TestCase):
             )
         self.assertEqual(opts["extractor_args"]["youtube"]["player_client"], ["default"])
         self.assertEqual(opts["js_runtimes"], {"node": {}})
-        self.assertEqual(opts["postprocessors"][0]["preferredquality"], "320")
 
 
 class SpotifyAndConfigFixesTest(unittest.TestCase):
@@ -337,3 +336,39 @@ class AudioMetadataAndUploaderTest(unittest.TestCase):
         )
         kw = uploader._audio_meta_kwargs(res)
         self.assertEqual(kw, {"title": "Jimmy Jump", "performer": "Octave", "duration": 193})
+
+
+class AudioPassthroughTest(unittest.TestCase):
+    def test_audio_format_prefers_native_mp3_and_m4a(self):
+        fmt = downloader._audio_format()
+        self.assertTrue(fmt.startswith("bestaudio[ext=mp3]/bestaudio[ext=m4a]/"))
+
+    def test_ensure_telegram_audio_skips_reencode_for_mp3_and_m4a(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for name in ("track.mp3", "track.m4a"):
+                f = out / name
+                f.write_bytes(b"audio-bytes")
+                with patch.object(downloader.subprocess, "run") as mock_run:
+                    got = downloader._ensure_telegram_audio(f, out)
+                self.assertEqual(got, f)
+                mock_run.assert_not_called()
+
+    def test_ensure_telegram_audio_converts_webm_to_320k_mp3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            webm = out / "track.webm"
+            webm.write_bytes(b"webm-bytes")
+
+            def fake_run(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"mp3-bytes")
+                return type("Proc", (), {"returncode": 0})()
+
+            with (
+                patch.object(downloader.shutil, "which", return_value="/usr/bin/ffmpeg"),
+                patch.object(downloader.subprocess, "run", side_effect=fake_run) as mock_run,
+            ):
+                got = downloader._ensure_telegram_audio(webm, out)
+            self.assertEqual(got, out / "track.mp3")
+            self.assertFalse(webm.exists())
+            self.assertIn("320k", mock_run.call_args[0][0])
